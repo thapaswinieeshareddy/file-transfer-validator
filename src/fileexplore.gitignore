@@ -1,6 +1,0 @@
-*.class
-.vscode/
-out/
-*.log
-*.tmp
-.DS_Store
