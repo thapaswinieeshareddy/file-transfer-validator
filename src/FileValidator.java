@@ -1,69 +1,122 @@
-import java.io.*;
-import java.security.*;
-import java.util.*;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.stream.Stream;
 
+/**
+ * Compares a source and a destination directory (recursively) and reports
+ * VALID, MISSING, MISMATCH, EXTRA and ERROR files using size and SHA-256.
+ *
+ * Exit codes: 0 = all files valid, 1 = discrepancies found, 2 = bad arguments or fatal error.
+ */
 public class FileValidator {
 
-    public static void main(String[] args) throws Exception {
+    private static final int BUFFER_SIZE = 8192;
+
+    public static void main(String[] args) {
         if (args.length != 2) {
-            System.out.println("Usage: java FileValidator <source_folder> <destination_folder>");
-            return;
+            System.err.println("Usage: java FileValidator <source_folder> <destination_folder>");
+            System.exit(2);
         }
 
-        File src = new File(args[0]);
-        File dest = new File(args[1]);
+        Path src = Paths.get(args[0]);
+        Path dest = Paths.get(args[1]);
 
-        if (!src.isDirectory() || !dest.isDirectory()) {
-            System.out.println("Both paths must be directories!");
-            return;
+        if (!Files.isDirectory(src) || !Files.isDirectory(dest)) {
+            System.err.println("Both paths must be existing directories.");
+            System.exit(2);
         }
 
-        validateFiles(src, dest);
+        try {
+            System.exit(validate(src, dest));
+        } catch (IOException e) {
+            System.err.println("Fatal error while scanning directories: " + e.getMessage());
+            System.exit(2);
+        }
     }
 
-    private static void validateFiles(File src, File dest) throws Exception {
-        File[] sourceFiles = src.listFiles();
-        File[] destFiles = dest.listFiles();
+    /** Runs the comparison, prints the report and returns the exit code. */
+    private static int validate(Path src, Path dest) throws IOException {
+        Map<String, Path> srcFiles = scan(src);
+        Map<String, Path> destFiles = scan(dest);
 
-        if (sourceFiles == null || destFiles == null) {
-            System.out.println("Error reading files.");
-            return;
-        }
+        int valid = 0, missing = 0, mismatch = 0, extra = 0, errors = 0;
 
-        Map<String, File> destMap = new HashMap<>();
-        for (File f : destFiles) destMap.put(f.getName(), f);
+        System.out.println("Validation Report");
+        System.out.println("-----------------");
 
-        System.out.println("\nValidation Report:");
-        for (File file : sourceFiles) {
-            if (!destMap.containsKey(file.getName())) {
-                System.out.println("MISSING: " + file.getName());
+        for (Map.Entry<String, Path> entry : srcFiles.entrySet()) {
+            String name = entry.getKey();
+            Path destPath = destFiles.get(name);
+
+            if (destPath == null) {
+                System.out.println("MISSING:  " + name);
+                missing++;
                 continue;
             }
 
-            File destFile = destMap.get(file.getName());
-            boolean sameSize = file.length() == destFile.length();
-            boolean sameChecksum = getChecksum(file).equals(getChecksum(destFile));
+            try {
+                boolean sameSize = Files.size(entry.getValue()) == Files.size(destPath);
+                boolean sameHash = sameSize
+                        && checksum(entry.getValue()).equals(checksum(destPath));
 
-            if (sameSize && sameChecksum)
-                System.out.println("VALID: " + file.getName());
-            else
-                System.out.println("MISMATCH: " + file.getName());
+                if (sameHash) {
+                    System.out.println("VALID:    " + name);
+                    valid++;
+                } else {
+                    System.out.println("MISMATCH: " + name);
+                    mismatch++;
+                }
+            } catch (IOException | NoSuchAlgorithmException e) {
+                System.out.println("ERROR:    " + name + " (" + e.getMessage() + ")");
+                errors++;
+            }
         }
+
+        for (String name : destFiles.keySet()) {
+            if (!srcFiles.containsKey(name)) {
+                System.out.println("EXTRA:    " + name);
+                extra++;
+            }
+        }
+
+        System.out.println("-----------------");
+        System.out.printf("Valid: %d | Missing: %d | Mismatch: %d | Extra: %d | Errors: %d%n",
+                valid, missing, mismatch, extra, errors);
+
+        return (missing + mismatch + extra + errors) == 0 ? 0 : 1;
     }
 
-    private static String getChecksum(File file) throws Exception {
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        FileInputStream fis = new FileInputStream(file);
-        byte[] data = new byte[4096];
-        int bytesRead;
-        while ((bytesRead = fis.read(data)) != -1) {
-            md.update(data, 0, bytesRead);
+    /** Recursively collects regular files, keyed by their path relative to the root. */
+    private static Map<String, Path> scan(Path root) throws IOException {
+        Map<String, Path> files = new TreeMap<>();
+        try (Stream<Path> walk = Files.walk(root)) {
+            walk.filter(Files::isRegularFile)
+                .forEach(p -> files.put(root.relativize(p).toString().replace('\\', '/'), p));
         }
-        fis.close();
+        return files;
+    }
 
-        byte[] hashBytes = md.digest();
+    /** Computes the SHA-256 checksum of a file, reading it in small chunks. */
+    private static String checksum(Path file) throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = Files.newInputStream(file)) {
+            byte[] buffer = new byte[BUFFER_SIZE];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
         StringBuilder sb = new StringBuilder();
-        for (byte b : hashBytes) sb.append(String.format("%02x", b));
+        for (byte b : digest.digest()) {
+            sb.append(String.format("%02x", b));
+        }
         return sb.toString();
     }
 }
